@@ -6,17 +6,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import threading
 
 from gi.repository import Gio, GLib
 
+from .bulk_rename import RenameOutcome, RenameRequest, RenameResult, apply_rename, validate_rename
 from .duplicates import (
     DuplicateCopy,
     DuplicateTrashResult,
     FileChangedError,
+    FileVersion,
     ScanCancelled,
     TrashOutcome,
+    check_cancelled,
     identical,
     is_trash_path,
 )
@@ -203,6 +206,88 @@ class OperationService:
             return [renamed]
 
         self._submit(operation, callback, title=f"Rename to {clean_name}")
+
+    def rename_files(
+        self,
+        requests: Iterable[RenameRequest],
+        callback: Callable[[RenameResult], None],
+        progress: ProgressCallback | None = None,
+        *,
+        preflight: bool = False,
+        title: str = "Rename files",
+    ) -> Gio.Cancellable:
+        """
+        Apply reviewed renames and retain inverses for every completed item.
+
+        Undo and redo preflight all pending names before changing any of them.
+        Each item is revalidated again immediately before its rename.
+        """
+
+        request_list = tuple(requests)
+        sources = {request.source for request in request_list}
+        targets = {request.target for request in request_list}
+        if (len(sources) != len(request_list) or len(targets) != len(request_list)
+                or sources & targets):
+            raise ValueError("Batch source and target names must be unique and cannot overlap.")
+        outcomes: list[RenameOutcome] = []
+        version_updates: dict[FileVersion, FileVersion] = {}
+        version_groups: dict[tuple[int, ...], set[FileVersion]] = {}
+
+        def operation(cancellable, report):
+            changed = []
+            if preflight:
+                try:
+                    for request in request_list:
+                        check_cancelled(cancellable.is_cancelled)
+                        validate_rename(request)
+                except (OSError, ValueError, ScanCancelled) as error:
+                    reason = str(error) or "Operation cancelled."
+                    outcomes.extend(RenameOutcome(request, "skipped", reason) for request in request_list)
+                    report.summary = reason
+                    report.failed = not cancellable.is_cancelled()
+                    return changed
+            for index, request in enumerate(request_list, 1):
+                if cancellable.is_cancelled():
+                    outcomes.append(RenameOutcome(request, "skipped", "Operation cancelled."))
+                    continue
+                try:
+                    reviewed_version = version_updates.get(request.version, request.version)
+                    reverse = apply_rename(replace(request, version=reviewed_version))
+                    # Renaming a hard link changes the shared inode ctime. Carry
+                    # only versions caused by our own successful renames forward.
+                    versions = version_groups.setdefault(request.version[:2], set())
+                    versions.update((request.version, reviewed_version))
+                    for version in versions:
+                        version_updates[version] = reverse.version
+                    outcomes.append(RenameOutcome(request, "renamed", reverse=reverse))
+                    changed.extend(Gio.File.new_for_path(str(path)) for path in (request.source, request.target))
+                except (FileChangedError, FileExistsError, FileNotFoundError) as error:
+                    outcomes.append(RenameOutcome(request, "skipped", str(error)))
+                except (OSError, ValueError) as error:
+                    outcomes.append(RenameOutcome(request, "failed", str(error)))
+                report(request.source.name, index, len(request_list))
+            report.summary = RenameResult(tuple(outcomes)).summary
+            report.failed = any(outcome.status != "renamed" for outcome in outcomes)
+            return changed
+
+        def completed(error, _changed):
+            if error is not None:
+                outcomes.extend(
+                    RenameOutcome(request, "failed", str(error))
+                    for request in request_list[len(outcomes):]
+                )
+            final_outcomes = tuple(
+                replace(outcome, reverse=replace(
+                    outcome.reverse,
+                    version=version_updates.get(outcome.reverse.version, outcome.reverse.version),
+                )) if outcome.reverse is not None else outcome
+                for outcome in outcomes
+            )
+            callback(RenameResult(
+                final_outcomes, str(error) if error else "", tuple(version_updates.items()),
+            ))
+
+        return self._submit(operation, completed, progress, title=title)
 
     def delete_empty_directory(
         self,

@@ -125,11 +125,28 @@ The directory-view context menu is adapted to its target and selection. Director
 
 A local executable file provides `Run as program in background` and `Run as program in terminal` directly from the context menu. Background execution has no visible terminal and discards program output; terminal execution opens the default terminal for interaction and output. Both modes use the executable parent directory as the working directory. The terminal is launched with the desktop startup-notification context and originating input timestamp so that focus can be transferred without minimising.
 
-The main and background menus provide `New directory…` and `New file…`; the editable defaults are `directory` and `file`. A newly created directory is selected after the refreshed view has loaded it. `Open in terminal` targets a selected directory or the displayed directory when requested from the view background. `Paste` is shown in context menus only when the clipboard contains files.
+The main and background menus provide `New directory…` and `New file…`; the editable defaults are `directory` and `file`. Both creation dialogues provide `Generate UUID4T8 (lowercase)` (`Alt+L`) and `Generate UUID4T8 (uppercase)` (`Alt+U`) to replace the name with the first eight characters of a freshly generated UUID4, with at least one letter. `Generate UTC timestamp` (`Alt+T`) fills the name with the current UTC date and time to the minute, such as `2026-11-27T1548Z`. Each selection generates a value when requested; timestamp values remain the same within a minute. Generated names can be edited before creation is confirmed. A newly created directory is selected after the refreshed view has loaded it. `Open in terminal` targets a selected directory or the displayed directory when requested from the view background. `Paste` is shown in context menus only when the clipboard contains files.
 
 Archive actions are provided by the item context menu. The selected format is conveyed to File Roller by the filename suffix, and File Roller handles password dialogues for encrypted archives.
 
 Undo and redo are session-only and safely reverse rename, creation of an empty directory, and creation of an empty file. Copy, move, drag-and-drop transfer, duplication, empty-file restoration, Trash, permanent deletion and externally handled archive operations install an undo barrier. Requesting `Undo` after one of those operations displays a dialogue explaining that it cannot be undone safely. Older history is discarded so that an inverse is not applied out of chronological order.
+
+`Rename files…` at a directory context menu reviews immediate regular files at the selected local directory; the directory-background menu targets the displayed directory. The fixed directory path is shown. Directories, symbolic links and special files are excluded. `Include hidden files` is disabled initially; hidden names include dot-prefixed names and backup names ending in `~`. Search and view filters do not restrict the review.
+
+Choose `Append UUID4T8` or `Replace basename with UUID4T8`, and `Lowercase` or `Uppercase`. Each generated identifier has eight hexadecimal characters and at least one letter. The final extension and leading dots are preserved.
+
+|Original name   |Append UUID4T8           |Replace basename|
+|----------------|-------------------------|----------------|
+|`report.pdf`    |`report_a3f719bc.pdf`    |`a3f719bc.pdf`  |
+|`README`        |`README_b8d204ea`        |`b8d204ea`      |
+|`archive.tar.gz`|`archive.tar_c91e4b07.gz`|`c91e4b07.gz`   |
+|`.env`          |`.env_a3f719bc`          |`.a3f719bc`     |
+
+Select `Preview names` to inspect current and proposed names. Reviewed files start selected and can be deselected individually or through `Select all` and `Deselect all`. Names remain fixed until `Preview names` or `Regenerate IDs` is selected. Changing operation, letter case or hidden-file settings requires another preview. `Rename selected files` applies exactly the reviewed names. Preview issues and renamed, skipped and failed counts are reported with details.
+
+Target names are checked against existing directory entries and other proposed names. The filesystem rename operation also refuses to overwrite an entry created after preview, including a dangling symbolic link. Changed or missing source files and changed directories are skipped. Unsupported filesystems are reported without falling back to an overwriting rename. File identity, metadata and directory identity are rechecked before each rename; concurrent source replacement between the final check and rename cannot be excluded. Avoid modifying the target directory during a batch.
+
+Progress and cancellation are available through the review and operation panel. `Stop` or closing an active review cancels remaining work. Completed renames, including a partial batch, form one session undo action (`Ctrl+Z`); redo uses the same reviewed names (`Ctrl+Shift+Z`). Undo and redo check all pending source files and destination names before beginning, and never overwrite occupied names. If cancellation or a later conflict interrupts undo or redo, completed changes are retained and the remaining changes can be retried. Undo and redo are unavailable while file operations are running.
 
 `Find duplicate copies…` identifies redundant, identical copies at the same directory so that selected copies can be moved to the system Trash while one file is retained. This is useful after repeated downloads or file-copy operations have produced files such as `report.pdf`, `report (1).pdf` and `report (copy).pdf`. Each proposed copy is checked against the retained file before removal.
 

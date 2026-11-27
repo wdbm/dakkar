@@ -6,10 +6,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import threading
+import uuid
 
 import gi
 
@@ -19,6 +20,7 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 
 from .archive import launch_archive_manager
 from .bookmarks import load_bookmarks
+from .bulk_rename import RenameHistory, RenameResult
 from .browser import (
     DEFAULT_GRID_PADDING,
     DEFAULT_GRID_SPACING,
@@ -54,6 +56,7 @@ from .operations import (
     OperationService,
     TransferConflict,
 )
+from .rename_dialog import RenameDialog
 from .saved_searches import SavedSearch, SavedSearchStore
 from .terminal import terminal_program_arguments
 from .thumbnails import ThumbnailService
@@ -138,6 +141,7 @@ class DakkarWindow(Gtk.ApplicationWindow):
         self.undo_manager = UndoManager()
         self._duplicate_dialogs: set[DuplicateDialog] = set()
         self._empty_file_dialogs: set[EmptyFileDialog] = set()
+        self._rename_dialogs: set[RenameDialog] = set()
         self._closing = False
         self._sidebar_rows: list[Gtk.ListBoxRow] = []
         self._path_buttons: list[Gtk.Widget] = []
@@ -183,6 +187,9 @@ class DakkarWindow(Gtk.ApplicationWindow):
             )
 
         self._install_actions()
+        self._operation_monitor_handler = self.operations.monitor.connect(
+            "changed", lambda *_: self._update_action_availability() if not self._closing else None,
+        )
         self._install_mouse_navigation()
         self.connect("close-request", self._close_requested)
 
@@ -1646,6 +1653,7 @@ class DakkarWindow(Gtk.ApplicationWindow):
             "paste-to": self._paste_to,
             "find-duplicates-at": self._find_duplicates_at,
             "restore-empty-files-at": self._restore_empty_files_at,
+            "rename-files-at": self._rename_files_at,
         }
         string_type = GLib.VariantType.new("s")
         for name, callback in targeted_callbacks.items():
@@ -1683,8 +1691,8 @@ class DakkarWindow(Gtk.ApplicationWindow):
             "copy-name": bool(selected),
             "copy-path": bool(selected),
             "rename": single_item is not None,
-            "undo": self.undo_manager.can_undo,
-            "redo": self.undo_manager.can_redo,
+            "undo": self.undo_manager.can_undo and not self.operations.monitor.busy,
+            "redo": self.undo_manager.can_redo and not self.operations.monitor.busy,
             "trash": bool(selected),
             "delete": bool(selected),
             "copy": bool(selected),
@@ -1814,7 +1822,10 @@ class DakkarWindow(Gtk.ApplicationWindow):
 
             self.operations.create_directory(parent, clean_name, completed)
 
-        self.prompt_text("Create directory", "Directory name", "directory", create)
+        self.prompt_text(
+            "Create directory", "Directory name", "directory", create,
+            offer_generated_names=True,
+        )
 
     def _new_file(self) -> None:
         tab = self.active_tab
@@ -1847,7 +1858,10 @@ class DakkarWindow(Gtk.ApplicationWindow):
 
             self.operations.create_file(parent, clean_name, completed)
 
-        self.prompt_text("Create file", "File name", "file", create)
+        self.prompt_text(
+            "Create file", "File name", "file", create,
+            offer_generated_names=True,
+        )
 
     def _set_clipboard_text(self, text: str) -> None:
         value = GObject.Value()
@@ -1924,12 +1938,16 @@ class DakkarWindow(Gtk.ApplicationWindow):
         self.prompt_text("Rename item", "New name", original_name, rename)
 
     def _undo(self) -> None:
+        if self.operations.monitor.busy:
+            return
         started = self.undo_manager.undo(self._undo_done)
         self._update_action_availability()
         if not started and self.active_tab is not None:
             self.active_tab.status_label.set_text("Nothing can be undone")
 
     def _redo(self) -> None:
+        if self.operations.monitor.busy:
+            return
         started = self.undo_manager.redo(self._undo_done)
         self._update_action_availability()
         if not started and self.active_tab is not None:
@@ -2392,6 +2410,80 @@ class DakkarWindow(Gtk.ApplicationWindow):
                 self.active_tab.status_label.set_text(f"{status}…")
         except OSError as error:
             self.show_error(status, error)
+
+    @staticmethod
+    def can_rename_files(location: Gio.File) -> bool:
+        """
+        Permit batch rename review at native directories outside Trash storage.
+        """
+
+        path = location.get_path()
+        return path is not None and not is_trash_path(Path(path))
+
+    def _rename_files_at(self, location: Gio.File) -> None:
+        if not self.can_rename_files(location):
+            return
+        root = Path(location.get_path())
+        for dialog in self._rename_dialogs:
+            if dialog.root == root:
+                dialog.present()
+                return
+        dialog = RenameDialog(self, root)
+        self._rename_dialogs.add(dialog)
+        dialog.present()
+
+    def _refresh_renamed_views(self, result: RenameResult) -> None:
+        removed = []
+        added = []
+        for outcome in result.outcomes:
+            if outcome.status == "renamed":
+                removed.append(Gio.File.new_for_path(str(outcome.request.source)))
+                added.append(Gio.File.new_for_path(str(outcome.request.target)))
+        if self._closing or not added:
+            return
+        for notebook in self.pane_notebooks:
+            for page in range(notebook.get_n_pages()):
+                tab = notebook.get_nth_page(page)
+                if isinstance(tab, BrowserTab):
+                    tab.files_removed(removed)
+                    tab.files_replaced(added)
+
+    def files_renamed(self, result: RenameResult) -> None:
+        """
+        Retain a single undo action for all completed renames, including partial batches.
+        """
+
+        if self._closing:
+            return
+        inverses = tuple(item.reverse for item in result.outcomes if item.reverse is not None)
+        if inverses:
+            history = RenameHistory(tuple(reversed(inverses)))
+
+            def restore_names(done) -> None:
+                def completed(restored: RenameResult) -> None:
+                    complete = history.accept(restored)
+                    self._refresh_renamed_views(restored)
+                    error = None
+                    if not complete:
+                        reasons = [
+                            f"{item.request.source.name}: {item.reason}"
+                            for item in restored.outcomes if item.status != "renamed"
+                        ]
+                        error = OSError(
+                            "Some names could not be restored. Completed changes were retained; "
+                            "the remaining names can be retried.\n" + "\n".join(reasons)
+                        )
+                    done(error, [])
+
+                self.operations.rename_files(
+                    history.pending, completed, preflight=True, title="Restore reviewed file names",
+                )
+
+            self.undo_manager.push(UndoableAction(
+                f"Rename {len(inverses)} files", restore_names, restore_names,
+            ))
+        self._refresh_renamed_views(result)
+        self._update_action_availability()
 
     @staticmethod
     def can_find_duplicates(location: Gio.File) -> bool:
@@ -2961,6 +3053,8 @@ class DakkarWindow(Gtk.ApplicationWindow):
         label: str,
         initial: str,
         callback: Callable[[str], None],
+        *,
+        offer_generated_names: bool = False,
     ) -> None:
         dialog = Gtk.Dialog(title=title, transient_for=self, modal=True)
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
@@ -2975,6 +3069,51 @@ class DakkarWindow(Gtk.ApplicationWindow):
         entry = Gtk.Entry(text=initial, activates_default=True)
         entry.select_region(0, -1)
         content.append(entry)
+        if offer_generated_names:
+            def set_generated_name(name: str) -> None:
+                entry.set_text(name)
+                entry.grab_focus()
+                entry.select_region(0, -1)
+
+            def generate_uuid_name(_button: Gtk.Button, uppercase: bool) -> None:
+                while True:
+                    name = str(uuid.uuid4())[:8]
+                    if any(character.isalpha() for character in name):
+                        break
+                set_generated_name(name.upper() if uppercase else name)
+
+            for uppercase, case_label, shortcut in (
+                (False, "lowercase", "Alt+L"),
+                (True, "uppercase", "Alt+U"),
+            ):
+                generate_button = Gtk.Button(
+                    label=f"Generate UUID4T8 (_{case_label})",
+                    use_underline=True,
+                    halign=Gtk.Align.START,
+                )
+                generate_button.set_tooltip_text(
+                    f"Replace the name with a fresh eight-character {case_label} "
+                    f"UUID4T8 containing at least one letter ({shortcut})."
+                )
+                generate_button.connect("clicked", generate_uuid_name, uppercase)
+                content.append(generate_button)
+
+            timestamp_button = Gtk.Button(
+                label="Generate UTC _timestamp",
+                use_underline=True,
+                halign=Gtk.Align.START,
+            )
+            timestamp_button.set_tooltip_text(
+                "Replace the name with the current UTC date and time, "
+                "to the minute, such as 2026-11-27T1548Z (Alt+T)."
+            )
+            timestamp_button.connect(
+                "clicked",
+                lambda _button: set_generated_name(
+                    datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%MZ")
+                ),
+            )
+            content.append(timestamp_button)
         dialog.set_default_response(Gtk.ResponseType.OK)
 
         def response(target, response_id):
@@ -3026,6 +3165,9 @@ class DakkarWindow(Gtk.ApplicationWindow):
 
     def _close_requested(self, _window) -> bool:
         self._closing = True
+        for dialog in tuple(self._rename_dialogs):
+            dialog.close_review()
+        self.operations.monitor.disconnect(self._operation_monitor_handler)
         for dialog in tuple(self._duplicate_dialogs):
             dialog.close_review()
         for dialog in tuple(self._empty_file_dialogs):

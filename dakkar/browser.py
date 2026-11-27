@@ -832,6 +832,12 @@ class BrowserTab(Gtk.Box):
         if all_files:
             open_section.append("Open with…", "win.open-with")
         if target_directory is not None:
+            if self.window.can_rename_files(target_directory):
+                open_section.append_item(
+                    self._targeted_menu_item(
+                        "Rename files…", "win.rename-files-at", target_directory,
+                    )
+                )
             open_section.append_item(
                 self._targeted_menu_item(
                     "Open in terminal",
