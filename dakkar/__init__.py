@@ -5,4 +5,4 @@ Copyright (C) 2026 William Breaden Madden
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 
-__VERSION__ = "2026-11-08T0050Z"
+__VERSION__ = "2026-11-27T1717Z"

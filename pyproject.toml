@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dakkar"
-version = "2026.11.8.50"
+version = "2026.11.27.1717"
 description = "Dakkar is a GNOME file browser with grid, list, tab and pane views."
 readme = "README.md"
 requires-python = ">=3.10"
