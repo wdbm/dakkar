@@ -1,5 +1,5 @@
 """
-Prepare and apply reviewed, non-overwriting UUID4T8 file renames.
+Prepare and apply reviewed, non-overwriting file renames.
 """
 
 from __future__ import annotations
@@ -10,7 +10,9 @@ import ctypes
 import errno
 import os
 from pathlib import Path
+import re
 import stat
+import unicodedata
 import uuid
 
 from .duplicates import (
@@ -99,9 +101,9 @@ class RenameHistory:
         return True
 
 
-def generated_filename(filename: str, tag: str, replace_basename: bool) -> str:
+def _filename_parts(filename: str) -> tuple[str, str, str]:
     """
-    Preserve leading dots and the final extension when adding or replacing a basename.
+    Separate leading dots, basename and final extension including its dot.
     """
 
     basename = filename.lstrip(".")
@@ -110,8 +112,36 @@ def generated_filename(filename: str, tag: str, replace_basename: bool) -> str:
     if not dot:
         stem = basename
         extension = ""
+    return prefix, stem, dot + extension
+
+
+def generated_filename(filename: str, tag: str, replace_basename: bool) -> str:
+    """
+    Preserve leading dots and the final extension when adding or replacing a basename.
+    """
+
+    prefix, stem, extension = _filename_parts(filename)
     name = tag if replace_basename else f"{stem}_{tag}"
-    return f"{prefix}{name}{dot}{extension}"
+    return f"{prefix}{name}{extension}"
+
+
+def slugified_filename(filename: str, *, url_style: bool = False) -> str:
+    """
+    Slugify the basename while retaining leading dots and the final extension.
+
+    Filename style preserves case and replaces whitespace with underscores.
+    URL style lowercases text and collapses whitespace and hyphens to hyphens.
+    Both styles use ASCII NFKD conversion and remove punctuation except
+    underscores and hyphens. Reject basenames which become empty.
+    """
+
+    prefix, stem, extension = _filename_parts(filename)
+    name = unicodedata.normalize("NFKD", stem).encode("ascii", "ignore").decode("ascii")
+    name = re.sub(r"[^\w\s-]", "", name).strip()
+    name = re.sub(r"[-\s]+", "-", name.lower()) if url_style else re.sub(r"\s+", "_", name)
+    if not name:
+        raise ValueError("Slug conversion produces an empty basename; the file will not be renamed.")
+    return f"{prefix}{name}{extension}"
 
 
 def preview_renames(
@@ -120,11 +150,18 @@ def preview_renames(
     uppercase: bool = False,
     include_hidden: bool = False,
     cancelled: Callable[[], bool] = lambda: False,
+    *,
+    slug_style: str | None = None,
 ) -> RenamePreview:
     """
-    Review immediate regular files and reserve distinct IDs and unused target names.
+    Review immediate regular files and reserve unused target names.
+
+    Slug styles are `filename` and `url`. Unchanged slug names are omitted;
+    occupied targets and every member of a conflicting target group are reported.
     """
 
+    if slug_style not in {None, "filename", "url"}:
+        raise ValueError("Slug style must be 'filename' or 'url'.")
     root = Path(os.path.abspath(root))
     if is_trash_path(root):
         raise ValueError("Trash storage cannot be renamed through this review.")
@@ -137,10 +174,13 @@ def preview_renames(
             name_limit = os.fpathconf(descriptor, "PC_NAME_MAX")
             candidates = []
             occupied = set()
+            existing_names: dict[str, set[str]] = {}
+            slug_targets: dict[str, list[RenameRequest]] = {}
             used_tags = set()
             for entry in entries:
                 check_cancelled(cancelled)
                 occupied.add(entry.name.casefold())
+                existing_names.setdefault(entry.name.casefold(), set()).add(entry.name)
                 if not include_hidden and (entry.name.startswith(".") or entry.name.endswith("~")):
                     continue
                 try:
@@ -151,6 +191,23 @@ def preview_renames(
                     issues.append(ScanIssue(root / entry.name, str(error)))
             for name, version in sorted(candidates):
                 check_cancelled(cancelled)
+                if slug_style is not None:
+                    try:
+                        target = slugified_filename(name, url_style=slug_style == "url")
+                    except ValueError as error:
+                        issues.append(ScanIssue(root / name, str(error)))
+                        continue
+                    if target == name:
+                        continue
+                    if name_limit > 0 and len(os.fsencode(target)) > name_limit:
+                        issues.append(ScanIssue(root / name, "Generated name exceeds the filesystem name limit."))
+                    elif existing_names.get(target.casefold(), set()) - {name}:
+                        issues.append(ScanIssue(root / name, f"Target name is already occupied: {target}"))
+                    else:
+                        slug_targets.setdefault(target.casefold(), []).append(
+                            RenameRequest(root / name, target, version, identity)
+                        )
+                    continue
                 for _attempt in range(MAX_NAME_ATTEMPTS):
                     check_cancelled(cancelled)
                     tag = str(uuid.uuid4())[:8]
@@ -167,6 +224,15 @@ def preview_renames(
                         break
                 else:
                     issues.append(ScanIssue(root / name, "An unused UUID4T8 name could not be generated."))
+            for group in slug_targets.values():
+                check_cancelled(cancelled)
+                if len(group) == 1:
+                    requests.append(group[0])
+                else:
+                    issues.extend(
+                        ScanIssue(request.source, f"Multiple files produce the target name: {request.target_name}")
+                        for request in group
+                    )
     except ScanCancelled:
         return RenamePreview((), tuple(issues), True)
     return RenamePreview(tuple(requests), tuple(issues), cancelled())

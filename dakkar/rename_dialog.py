@@ -1,5 +1,5 @@
 """
-Review UUID4T8 names before renaming files at a fixed directory.
+Review generated or slugified names before renaming files at a fixed directory.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 PREVIEW_RESPONSE = 1
 RENAME_RESPONSE = 2
 STOP_RESPONSE = 3
+SLUG_STYLES = {2: "filename", 3: "url"}
 
 
 class RenameRow(GObject.Object):
@@ -71,8 +72,12 @@ class RenameDialog(Gtk.Dialog):
         self.controls = Gtk.Grid(column_spacing=12, row_spacing=8)
         self.operation = Gtk.DropDown.new_from_strings([
             "Append UUID4T8", "Replace basename with UUID4T8",
+            "Slugify filenames", "Slugify filenames (URL style)",
         ])
         self.letter_case = Gtk.DropDown.new_from_strings(["Lowercase", "Uppercase"])
+        self.letter_case.set_tooltip_text(
+            "Applies to UUID4T8 identifiers. Slug styles determine their own letter case."
+        )
         for index, (label, widget) in enumerate((("_Operation", self.operation), ("Letter _case", self.letter_case))):
             heading = Gtk.Label(label=label, use_underline=True, xalign=0)
             heading.set_mnemonic_widget(widget)
@@ -83,10 +88,11 @@ class RenameDialog(Gtk.Dialog):
         self.include_hidden.connect("toggled", self._settings_changed)
         self.controls.attach(self.include_hidden, 0, 2, 2, 1)
         content.append(self.controls)
-        content.append(Gtk.Label(
+        self.naming_hint = Gtk.Label(
             label="The final extension and leading dots are preserved. Every UUID4T8 contains at least one letter.",
             xalign=0, wrap=True,
-        ))
+        )
+        content.append(self.naming_hint)
         progress = Gtk.Box(spacing=8)
         self.spinner = Gtk.Spinner()
         self.status = Gtk.Label(label="Select Preview names to review proposed renames.", xalign=0, wrap=True, hexpand=True)
@@ -177,12 +183,28 @@ class RenameDialog(Gtk.Dialog):
             return
         count = sum(row.selected for row in self._rows)
         ready = self._ready and not self._busy
+        slug_style = SLUG_STYLES.get(self.operation.get_selected())
+        self.letter_case.set_sensitive(slug_style is None)
+        if slug_style is None:
+            self.naming_hint.set_text(
+                "The final extension and leading dots are preserved. Every UUID4T8 contains at least one letter."
+            )
+        else:
+            style_description = (
+                "Basenames preserve case and use underscores for whitespace."
+                if slug_style == "filename" else
+                "Basenames use lowercase text and hyphens for whitespace."
+            )
+            self.naming_hint.set_text(
+                f"{style_description} Accents and punctuation are removed. "
+                "The final extension and leading dots are preserved. Unchanged names are omitted."
+            )
         self.selection_label.set_text(f"{count} of {len(self._rows)} files selected")
         self.rename_button.set_sensitive(ready and count > 0 and not self.owner.operations.monitor.busy)
         self.table.set_sensitive(ready)
         self.select_all_button.set_sensitive(ready and bool(self._rows))
         self.select_none_button.set_sensitive(ready and bool(self._rows))
-        self.regenerate_button.set_sensitive(ready and bool(self._rows))
+        self.regenerate_button.set_sensitive(ready and bool(self._rows) and slug_style is None)
         self.controls.set_sensitive(not self._busy)
         self.preview_button.set_sensitive(not self._busy)
         self.stop_button.set_sensitive(self._busy)
@@ -208,6 +230,7 @@ class RenameDialog(Gtk.Dialog):
         cancelled = self._cancelled
         replace_basename = self.operation.get_selected() == 1
         uppercase = self.letter_case.get_selected() == 1
+        slug_style = SLUG_STYLES.get(self.operation.get_selected())
         include_hidden = self.include_hidden.get_active()
         self._ready = False
         self._busy = True
@@ -219,7 +242,10 @@ class RenameDialog(Gtk.Dialog):
 
         def run() -> None:
             try:
-                result = preview_renames(self.root, replace_basename, uppercase, include_hidden, cancelled.is_set)
+                result = preview_renames(
+                    self.root, replace_basename, uppercase, include_hidden, cancelled.is_set,
+                    slug_style=slug_style,
+                )
             except Exception as error:
                 # Always complete the worker boundary so that controls recover.
                 result = RenamePreview(issues=(ScanIssue(self.root, str(error)),))
