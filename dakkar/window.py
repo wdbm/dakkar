@@ -939,6 +939,7 @@ class DakkarWindow(Gtk.ApplicationWindow):
         popover = Gtk.PopoverMenu.new_from_model(Gio.Menu())
         popover.set_parent(button)
         context_click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        context_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         context_click.connect(
             "pressed",
             self._path_button_context_pressed,
@@ -949,6 +950,23 @@ class DakkarWindow(Gtk.ApplicationWindow):
         button._dakkar_context_gesture = context_click
         button._dakkar_context_popover = popover
         button._dakkar_location_uri = location.get_uri()
+        middle_click = Gtk.GestureClick(button=Gdk.BUTTON_MIDDLE)
+        middle_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        middle_click.connect("pressed", self._path_button_middle_pressed, location)
+        button.add_controller(middle_click)
+        button._dakkar_middle_gesture = middle_click
+
+    def _path_button_middle_pressed(
+        self,
+        gesture: Gtk.GestureClick,
+        _count: int,
+        _x: float,
+        _y: float,
+        location: Gio.File,
+    ) -> None:
+        # Opening a tab rebuilds the path bar and removes the originating button.
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self.open_location_in_tab(location)
 
     def _path_button_context_pressed(
         self,
@@ -1475,6 +1493,10 @@ class DakkarWindow(Gtk.ApplicationWindow):
         for file in reversed(lineage):
             label = file.get_basename() or file.get_parse_name()
             button = Gtk.Button(label=label, has_frame=False)
+            button.set_tooltip_text(
+                f"{file.get_parse_name()}\n"
+                "Right-click for directory actions; middle-click to open in a new tab."
+            )
             button.connect(
                 "clicked",
                 lambda _button, target=file: self._navigate_active(target),
