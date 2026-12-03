@@ -9,7 +9,7 @@ import threading
 
 from gi.repository import Gio, GLib
 
-from .models import FILE_ATTRIBUTES, ItemData
+from .models import FILE_ATTRIBUTES, LISTING_ATTRIBUTES, ItemData
 
 
 BatchCallback = Callable[[int, list[ItemData]], None]
@@ -17,6 +17,28 @@ DoneCallback = Callable[[int, Exception | None], None]
 DirectoryMetadata = tuple[str, int | None, int, int]
 DirectoryMetadataCallback = Callable[[int, list[DirectoryMetadata]], None]
 SelectionSizeCallback = Callable[[int, int, bool], None]
+DIRECTORY_DELIVERY_INTERVAL_MS = 8
+
+
+def order_directory_items(items: list[ItemData], key: str, descending: bool) -> None:
+    """
+    Order listing data in the worker, retaining directories before files.
+    """
+
+    def value(item: ItemData):
+        if key == "size":
+            return item.size
+        if key in {"modified", "deep-modified"}:
+            return item.modified
+        if key == "type":
+            description = "Directory" if item.is_directory else (
+                Gio.content_type_get_description(item.content_type) or item.content_type
+            )
+            return GLib.utf8_collate_key_for_filename(description, -1)
+        return item.name_collation_key or GLib.utf8_collate_key_for_filename(item.display_name, -1)
+
+    items.sort(key=value, reverse=descending)
+    items.sort(key=lambda item: not item.is_directory)
 
 
 def _idle_call(callback: Callable, *arguments) -> bool:
@@ -51,6 +73,10 @@ class DirectoryLoader:
         include_hidden: bool,
         on_batch: BatchCallback,
         on_done: DoneCallback,
+        *,
+        sort_key: str | None = None,
+        descending: bool = False,
+        lightweight: bool = False,
     ) -> int:
         self.cancel()
         with self._lock:
@@ -68,6 +94,9 @@ class DirectoryLoader:
                 cancellable,
                 on_batch,
                 on_done,
+                sort_key,
+                descending,
+                lightweight,
             ),
             name=f"dakkar-directory-{generation}",
             daemon=True,
@@ -83,6 +112,9 @@ class DirectoryLoader:
         cancellable: Gio.Cancellable,
         on_batch: BatchCallback,
         on_done: DoneCallback,
+        sort_key: str | None,
+        descending: bool,
+        lightweight: bool,
     ) -> None:
         batch: list[ItemData] = []
         batch_size = self._initial_batch_size
@@ -90,7 +122,7 @@ class DirectoryLoader:
         enumerator: Gio.FileEnumerator | None = None
         try:
             enumerator = location.enumerate_children(
-                FILE_ATTRIBUTES,
+                LISTING_ATTRIBUTES if lightweight else FILE_ATTRIBUTES,
                 Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
                 cancellable,
             )
@@ -102,11 +134,13 @@ class DirectoryLoader:
                     continue
                 child = enumerator.get_child(info)
                 batch.append(ItemData.from_info(child, info))
-                if len(batch) >= batch_size:
+                if sort_key is None and len(batch) >= batch_size:
                     GLib.idle_add(_idle_call, on_batch, generation, batch)
                     batch = []
                     batch_size = self._batch_size
-            if batch:
+            if sort_key is not None and not cancellable.is_cancelled():
+                order_directory_items(batch, sort_key, descending)
+            if sort_key is None and batch:
                 GLib.idle_add(_idle_call, on_batch, generation, batch)
         except GLib.Error as caught:
             if not cancellable.is_cancelled():
@@ -122,7 +156,42 @@ class DirectoryLoader:
                     enumerator.close(cancellable)
                 except GLib.Error:
                     pass
-            GLib.idle_add(_idle_call, on_done, generation, error)
+            if sort_key is None:
+                GLib.idle_add(_idle_call, on_done, generation, error)
+            else:
+                self._deliver_ordered(generation, batch, cancellable, on_batch, on_done, error)
+
+    def _deliver_ordered(
+        self,
+        generation: int,
+        items: list[ItemData],
+        cancellable: Gio.Cancellable,
+        on_batch: BatchCallback,
+        on_done: DoneCallback,
+        error: Exception | None,
+    ) -> None:
+        """
+        Deliver bounded batches through one source, leaving time for input.
+        """
+
+        position = 0
+
+        def deliver() -> bool:
+            nonlocal position
+            if cancellable.is_cancelled():
+                on_done(generation, None)
+                return GLib.SOURCE_REMOVE
+            batch_size = self._initial_batch_size if position == 0 else self._batch_size
+            batch = items[position:position + batch_size]
+            position += len(batch)
+            if batch:
+                on_batch(generation, batch)
+            if position >= len(items):
+                on_done(generation, error)
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        GLib.timeout_add(DIRECTORY_DELIVERY_INTERVAL_MS, deliver)
 
 
 class DirectoryMetadataLoader:

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import threading
+from time import monotonic
 from typing import TYPE_CHECKING
 
 import gi
@@ -26,6 +27,7 @@ from .directory_tint import (
 )
 from .expandable import ExpandableDirectoryModel
 from .history import LocationHistory
+from .grid_layout import GRID_NAME_LINES, GridMeasurementCache, GridNameLabel
 from .local_search import IndexedFilenameSearch
 from .models import FileItem, ItemData, query_item_data
 from .operation_panel import OperationPanel
@@ -63,6 +65,12 @@ URI_SELECTION_RETRY_DELAY_MS = 100
 CONTEXT_MENU_MIN_HEIGHT = 176
 RECENT_DIRECTORY_CACHE_SIZE = 10
 RECENT_DIRECTORY_CACHE_ITEM_LIMIT = 50_000
+RECENT_DIRECTORY_CACHE_SECONDS = 120
+VIEW_UPDATE_INTERVAL_MS = 100
+VISIBLE_THUMBNAIL_DELAY_MS = 80
+CACHE_EXPIRY_INTERVAL_SECONDS = 30
+SCROLL_SETTLE_SECONDS = 0.1
+SCROLL_ANCHOR_FRAMES = 5
 DEFAULT_DESCENDING_SORT_KEYS = frozenset(
     {
         "modified",
@@ -98,6 +106,7 @@ def _compare_collation_keys(left_key: str, right_key: str) -> Gtk.Ordering:
 @dataclass(frozen=True, slots=True)
 class _DirectorySnapshot:
     items: tuple[ItemData, ...]
+    expires: float
 
 
 class BrowserTab(Gtk.Box):
@@ -115,6 +124,7 @@ class BrowserTab(Gtk.Box):
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.window = window
+        self._disposed = False
         self.context_menu_timestamp = Gdk.CURRENT_TIME
         self.location = location
         self.history = LocationHistory()
@@ -128,6 +138,12 @@ class BrowserTab(Gtk.Box):
         self.grid_icon_size = DEFAULT_ICON_SIZE
         self.show_full_item_names = DEFAULT_SHOW_FULL_ITEM_NAMES
         self._grid_cells: set[Gtk.Box] = set()
+        self._grid_measurements = GridMeasurementCache()
+        self._scroll_anchor = None
+        self._scroll_anchor_tick = 0
+        self._anchor_resume_at = 0.0
+        self._view_update_timeout = 0
+        self._visible_thumbnail_timeout = 0
         self._list_cells: set[Gtk.Box] = set()
         self._saved_expandable_uris: set[str] = set()
         self._directory_tint = DirectoryTintController(directory_tint)
@@ -158,6 +174,7 @@ class BrowserTab(Gtk.Box):
         self._directory_data_by_uri: dict[str, ItemData] = {}
         self._directory_data_positions: dict[str, int] = {}
         self._incoming_directory_data: list[ItemData] = []
+        self._directory_load_updates: dict[str, ItemData | None] = {}
         self._showing_cached_directory = False
         self._loaded_show_hidden = self.show_hidden
         self._recent_directories: OrderedDict[
@@ -187,7 +204,9 @@ class BrowserTab(Gtk.Box):
         self.store = Gio.ListStore.new(FileItem)
         self.sorter = Gtk.CustomSorter.new(self._compare_items)
         self.sorted_model = Gtk.SortListModel(model=self.store, sorter=self.sorter)
-        self.sorted_model.set_incremental(True)
+        # Worker-ordered batches can be merged without an idle sort moving
+        # already visible items through intermediate positions.
+        self.sorted_model.set_incremental(False)
         self.selection = Gtk.MultiSelection(model=self.sorted_model)
         self.expandable_model = ExpandableDirectoryModel(
             self.sorted_model,
@@ -251,6 +270,9 @@ class BrowserTab(Gtk.Box):
             "selection-changed",
             self._selection_changed,
         )
+        self._cache_expiry_timeout = GLib.timeout_add_seconds(
+            CACHE_EXPIRY_INTERVAL_SECONDS, self._expire_view_caches,
+        )
         self.navigate(location, add_history=False)
 
     def _scrolled(self, child: Gtk.Widget) -> Gtk.ScrolledWindow:
@@ -258,6 +280,7 @@ class BrowserTab(Gtk.Box):
         scrolled.add_css_class("dakkar-file-area")
         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scrolled.set_child(child)
+        scrolled.connect("map", lambda *_args: self._schedule_visible_thumbnails())
         scroll = Gtk.EventControllerScroll.new(
             Gtk.EventControllerScrollFlags.HORIZONTAL
             | Gtk.EventControllerScrollFlags.VERTICAL
@@ -265,7 +288,30 @@ class BrowserTab(Gtk.Box):
         scroll.connect("scroll", self._directory_scroll_input)
         scrolled.add_controller(scroll)
         scrolled._dakkar_scroll_controller = scroll
+        pointer = Gtk.GestureClick()
+        pointer.set_button(0)
+        pointer.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        pointer.connect("pressed", lambda *_args: self._scroll_interaction())
+        scrolled.add_controller(pointer)
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._scroll_key_pressed)
+        scrolled.add_controller(keys)
         return scrolled
+
+    def _scroll_interaction(self) -> None:
+        self._scroll_anchor = None
+        # GtkScrollable applies a new adjustment during allocation. Bounds
+        # read before that allocation still describe the preceding viewport.
+        self._anchor_resume_at = monotonic() + SCROLL_SETTLE_SECONDS
+        if not self._directory_enumeration_complete:
+            self._user_scrolled_during_load = True
+
+    def _scroll_key_pressed(self, _controller, keyval, _keycode, _state) -> bool:
+        if keyval in {Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Page_Up, Gdk.KEY_Page_Down,
+                      Gdk.KEY_Home, Gdk.KEY_End, Gdk.KEY_Left, Gdk.KEY_Right}:
+            self._scroll_interaction()
+        return False
 
     def _directory_scroll_input(
         self,
@@ -273,9 +319,68 @@ class BrowserTab(Gtk.Box):
         _delta_x: float,
         _delta_y: float,
     ) -> bool:
-        if not self._directory_enumeration_complete:
-            self._user_scrolled_during_load = True
+        self._scroll_interaction()
         return False
+
+    def _preserve_scroll_anchor(self) -> None:
+        if self._scroll_anchor is not None or monotonic() < self._anchor_resume_at:
+            return
+        viewport = self.stack.get_visible_child()
+        if not isinstance(viewport, Gtk.ScrolledWindow):
+            return
+        if viewport.get_vadjustment().get_value() <= 0:
+            return
+        candidates = []
+        cells = self._grid_cells if viewport is self.grid_scrolled_window else self._list_cells
+        for cell in cells:
+            item = getattr(cell, "_dakkar_item", None)
+            if item is None or not self._cell_intersects_viewport(cell, viewport):
+                continue
+            success, bounds = cell.compute_bounds(viewport)
+            if success:
+                candidates.append((bounds.get_y(), bounds.get_x(), item.uri))
+        if not candidates:
+            return
+        y, _x, uri = min(candidates)
+        self._scroll_anchor = (viewport, uri, y, SCROLL_ANCHOR_FRAMES)
+        if not self._scroll_anchor_tick:
+            self._scroll_anchor_tick = self.add_tick_callback(self._restore_scroll_anchor)
+
+    def _restore_scroll_anchor(self, _widget, _clock) -> bool:
+        if self._scroll_anchor is None:
+            self._scroll_anchor_tick = 0
+            return GLib.SOURCE_REMOVE
+        viewport, uri, offset, remaining = self._scroll_anchor
+        if self.stack.get_visible_child() is not viewport:
+            self._scroll_anchor = None
+            self._scroll_anchor_tick = 0
+            return GLib.SOURCE_REMOVE
+        cells = self._grid_cells if viewport is self.grid_scrolled_window else self._list_cells
+        found = False
+        for cell in cells:
+            item = getattr(cell, "_dakkar_item", None)
+            if item is None or item.uri != uri or not cell.get_mapped():
+                continue
+            success, bounds = cell.compute_bounds(viewport)
+            if success:
+                adjustment = viewport.get_vadjustment()
+                adjustment.set_value(adjustment.get_value() + bounds.get_y() - offset)
+                found = True
+                break
+        if not found:
+            selection = self._active_selection()
+            for position in range(selection.get_n_items()):
+                item = self._file_item_from_model_item(selection.get_item(position))
+                if item is not None and item.uri == uri:
+                    self._scroll_to_position(position)
+                    break
+            else:
+                remaining = 1
+        remaining -= 1
+        self._scroll_anchor = (viewport, uri, offset, remaining) if remaining else None
+        if not remaining:
+            self._scroll_anchor_tick = 0
+        return bool(remaining)
 
     def _create_item_icon(self, pixel_size: int) -> Gtk.Widget:
         if self._directory_tint.enabled:
@@ -296,6 +401,8 @@ class BrowserTab(Gtk.Box):
             getattr(cell, "_dakkar_thumbnail_request", None)
         )
         cell._dakkar_thumbnail_request = None
+        cell._dakkar_thumbnail_item = None
+        cell._dakkar_thumbnail_started = False
 
     def _request_cell_thumbnail(
         self,
@@ -303,16 +410,49 @@ class BrowserTab(Gtk.Box):
         item: FileItem,
     ) -> None:
         self._cancel_cell_thumbnail(cell)
-        cell._dakkar_thumbnail_request = self._thumbnails.request(
-            item.data,
-            lambda uri, texture, target=cell: self._set_grid_thumbnail(
-                target,
-                uri,
-                texture,
-            ),
-            self._thumbnail_owner_id,
-            self._thumbnail_generation,
-        )
+        cell._dakkar_thumbnail_item = item
+        self._schedule_visible_thumbnails()
+
+    def _schedule_visible_thumbnails(self) -> None:
+        if not self._disposed and not self._visible_thumbnail_timeout:
+            self._visible_thumbnail_timeout = GLib.timeout_add(
+                VISIBLE_THUMBNAIL_DELAY_MS, self._start_visible_thumbnails,
+            )
+
+    def _start_visible_thumbnails(self) -> bool:
+        self._visible_thumbnail_timeout = 0
+        viewport = self.stack.get_visible_child()
+        for cell in self._grid_cells | self._list_cells:
+            item = getattr(cell, "_dakkar_thumbnail_item", None)
+            if item is None:
+                continue
+            visible = self._cell_intersects_viewport(cell, viewport)
+            if not visible:
+                self._thumbnails.cancel_request(getattr(cell, "_dakkar_thumbnail_request", None))
+                cell._dakkar_thumbnail_request = None
+                cell._dakkar_thumbnail_started = False
+                continue
+            if getattr(cell, "_dakkar_thumbnail_started", False):
+                continue
+            cell._dakkar_thumbnail_started = True
+            cell._dakkar_thumbnail_request = self._thumbnails.request(
+                item.data,
+                lambda uri, texture, target=cell: self._set_grid_thumbnail(target, uri, texture),
+                self._thumbnail_owner_id,
+                self._thumbnail_generation,
+                lambda data, target=cell, bound=item: self._set_cell_details(target, bound, data),
+            )
+        return GLib.SOURCE_REMOVE
+
+    def _set_cell_details(self, cell: Gtk.Widget, item: FileItem, data: ItemData) -> None:
+        if getattr(cell, "_dakkar_item", None) is not item:
+            return
+        item.data = data
+        item.emit("metadata-changed")
+        if data.icon is not None:
+            cell._dakkar_image.set_from_gicon(data.icon)
+        if self._directory_items_by_uri.get(data.uri) is item:
+            self._set_directory_data(data)
 
     def _create_grid_view(self) -> Gtk.GridView:
         factory = Gtk.SignalListItemFactory()
@@ -321,6 +461,7 @@ class BrowserTab(Gtk.Box):
         factory.connect("unbind", self._grid_unbind)
         factory.connect("teardown", self._grid_teardown)
         view = Gtk.GridView(model=self.selection, factory=factory)
+        view.add_css_class("dakkar-grid-view")
         view.set_enable_rubberband(True)
         view.set_min_columns(2)
         view.set_max_columns(14)
@@ -329,20 +470,16 @@ class BrowserTab(Gtk.Box):
         return view
 
     def _grid_setup(self, _factory, list_item: Gtk.ListItem) -> None:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         box.add_css_class("dakkar-grid-cell")
         image = self._create_item_icon(self.grid_icon_size)
         image.set_size_request(self.grid_icon_size, self.grid_icon_size)
-        label = Gtk.Label(
-            wrap=True,
-            wrap_mode=Pango.WrapMode.WORD_CHAR,
-            justify=Gtk.Justification.CENTER,
-        )
+        label = GridNameLabel(self._grid_measurements)
         self._configure_grid_label(label)
         label.add_css_class("dakkar-grid-label")
-        count_label = Gtk.Label()
+        count_label = Gtk.Label(label=" ", ellipsize=Pango.EllipsizeMode.END)
+        count_label.set_width_chars(1)
         count_label.add_css_class("dim-label")
-        count_label.set_visible(False)
         box.append(image)
         box.append(label)
         box.append(count_label)
@@ -365,6 +502,7 @@ class BrowserTab(Gtk.Box):
                 self._dequeue_visible_directory_count(item)
             self._disconnect_metadata_cell(child)
             child._dakkar_item = None
+            child._dakkar_uri = None
 
     def _grid_teardown(self, _factory, list_item: Gtk.ListItem) -> None:
         child = list_item.get_child()
@@ -418,22 +556,21 @@ class BrowserTab(Gtk.Box):
     ) -> None:
         self._disconnect_metadata_cell(cell)
         cell._dakkar_item = item
-        if item.is_directory:
-            cell._dakkar_metadata_handler = item.connect(
-                "metadata-changed",
-                lambda changed_item: (
-                    callback(changed_item)
-                    if getattr(cell, "_dakkar_item", None) is changed_item
-                    else None
-                ),
-            )
+        cell._dakkar_metadata_handler = item.connect(
+            "metadata-changed",
+            lambda changed_item: (
+                callback(changed_item)
+                if getattr(cell, "_dakkar_item", None) is changed_item
+                else None
+            ),
+        )
 
     @staticmethod
     def _update_grid_count_label(cell: Gtk.Box, item: FileItem) -> None:
         if getattr(cell, "_dakkar_item", None) is not item:
             return
         if not item.is_directory:
-            cell._dakkar_count_label.set_visible(False)
+            cell._dakkar_count_label.set_text(" ")
             return
         if item.directory_count is None:
             cell._dakkar_count_label.set_text(" ")
@@ -1002,6 +1139,7 @@ class BrowserTab(Gtk.Box):
                 if isinstance(item, FileItem):
                     self._dequeue_visible_directory_count(item)
                 child._dakkar_item = None
+                child._dakkar_uri = None
 
         def teardown(_factory, list_item):
             child = list_item.get_child()
@@ -1104,6 +1242,7 @@ class BrowserTab(Gtk.Box):
                 expander._dakkar_expansion_handler = None
                 expander.set_list_row(None)
                 expander._dakkar_box._dakkar_item = None
+                expander._dakkar_box._dakkar_uri = None
 
         def teardown(_factory, list_item):
             expander = list_item.get_child()
@@ -1238,7 +1377,7 @@ class BrowserTab(Gtk.Box):
         elif self.sort_key == "deep-modified":
             result = self._compare_numbers(left.deep_modified, right.deep_modified)
         elif self.sort_key == "type":
-            result = _compare_strings(left.type_text, right.type_text)
+            result = _compare_collation_keys(left.type_collation_key, right.type_collation_key)
         elif self.sort_key == "relevance":
             result = self._compare_numbers(left.relevance, right.relevance)
         else:
@@ -1264,6 +1403,8 @@ class BrowserTab(Gtk.Box):
     def set_sort(self, key: str, descending: bool = False) -> None:
         if key not in SORT_KEYS:
             return
+        self._preserve_scroll_anchor()
+        previous_key = self.sort_key
         expanded_uris = self.expandable_model.expanded_uris()
         self.sort_key = key
         self.sort_descending = descending
@@ -1273,6 +1414,8 @@ class BrowserTab(Gtk.Box):
         self.expandable_model.refresh_metadata()
         self._update_directory_metadata_requirement()
         self.window.tab_sort_changed(self)
+        if key == "type" and previous_key != key and not self._searching:
+            self.refresh()
 
     @property
     def directory_tint_settings(self) -> DirectoryTintSettings:
@@ -1330,6 +1473,7 @@ class BrowserTab(Gtk.Box):
             else self.view_name
         )
         self.stack.set_visible_child_name(visible_name)
+        self._schedule_visible_thumbnails()
 
     def grab_view_focus(self) -> None:
         visible = self.stack.get_visible_child()
@@ -1348,6 +1492,8 @@ class BrowserTab(Gtk.Box):
         icon_size: int | None = None,
         show_full_item_names: bool | None = None,
     ) -> None:
+        self._preserve_scroll_anchor()
+        self._grid_measurements.clear()
         self.grid_padding = max(
             0,
             min(
@@ -1387,12 +1533,15 @@ class BrowserTab(Gtk.Box):
         Apply the selected grid-name presentation to a label.
         """
 
-        if self.show_full_item_names:
+        if isinstance(label, GridNameLabel):
+            label.configure(self.grid_icon_size, self.show_full_item_names)
+        elif self.show_full_item_names:
             label.set_lines(-1)
             label.set_ellipsize(Pango.EllipsizeMode.NONE)
             return
-        label.set_lines(4)
-        label.set_ellipsize(Pango.EllipsizeMode.END)
+        else:
+            label.set_lines(GRID_NAME_LINES)
+            label.set_ellipsize(Pango.EllipsizeMode.END)
 
     def _update_grid_style(self) -> None:
         self._grid_style_provider.load_from_data(
@@ -1409,7 +1558,7 @@ class BrowserTab(Gtk.Box):
             return
         key = (self.location.get_uri(), self._loaded_show_hidden)
         self._recent_directories[key] = _DirectorySnapshot(
-            tuple(self._directory_data)
+            tuple(self._directory_data), monotonic() + RECENT_DIRECTORY_CACHE_SECONDS,
         )
         self._recent_directories.move_to_end(key)
         while self._recent_directories and (
@@ -1426,11 +1575,34 @@ class BrowserTab(Gtk.Box):
         self,
         location: Gio.File,
     ) -> _DirectorySnapshot | None:
+        self._expire_view_caches()
         key = (location.get_uri(), self.show_hidden)
         snapshot = self._recent_directories.get(key)
         if snapshot is not None:
             self._recent_directories.move_to_end(key)
         return snapshot
+
+    def _expire_view_caches(self) -> bool:
+        now = monotonic()
+        for key, snapshot in tuple(self._recent_directories.items()):
+            if snapshot.expires <= now:
+                del self._recent_directories[key]
+        self._grid_measurements.prune()
+        return GLib.SOURCE_CONTINUE
+
+    def _schedule_view_update(self) -> None:
+        if not self._view_update_timeout:
+            self._view_update_timeout = GLib.timeout_add(
+                VIEW_UPDATE_INTERVAL_MS, self._flush_view_update,
+            )
+
+    def _flush_view_update(self) -> bool:
+        self._view_update_timeout = 0
+        if self._searching:
+            return GLib.SOURCE_REMOVE
+        self._refresh_directory_tints()
+        self._set_base_status(self._directory_status())
+        return GLib.SOURCE_REMOVE
 
     def _reset_directory_model(self, items: list[ItemData]) -> None:
         self._directory_data = list(items)
@@ -1547,6 +1719,7 @@ class BrowserTab(Gtk.Box):
                 selection.select_item(position, False)
 
     def _reconcile_directory_data(self, items: list[ItemData]) -> None:
+        self._preserve_scroll_anchor()
         selected_uris = {item.uri for item in self.selected_items()}
         current_by_uri = {data.uri: data for data in self._directory_data}
         replacement_by_uri = {data.uri: data for data in items}
@@ -1592,6 +1765,7 @@ class BrowserTab(Gtk.Box):
         snapshot = self._cached_directory_snapshot(location)
         self._showing_cached_directory = snapshot is not None
         self._incoming_directory_data = []
+        self._directory_load_updates.clear()
         self._reset_directory_model(
             list(snapshot.items) if snapshot is not None else []
         )
@@ -1611,11 +1785,26 @@ class BrowserTab(Gtk.Box):
             self.show_hidden,
             self._directory_batch,
             self._directory_done,
+            sort_key=self.sort_key,
+            descending=self.sort_descending,
+            lightweight=self.sort_key != "type" and self.search_mime_group == "all",
         )
         self._start_monitor()
         self.window.tab_location_changed(self)
 
     def cancel(self) -> None:
+        self._generation += 1
+        self._directory_load_updates.clear()
+        self._scroll_anchor = None
+        if self._scroll_anchor_tick:
+            self.remove_tick_callback(self._scroll_anchor_tick)
+            self._scroll_anchor_tick = 0
+        if self._view_update_timeout:
+            GLib.source_remove(self._view_update_timeout)
+            self._view_update_timeout = 0
+        if self._visible_thumbnail_timeout:
+            GLib.source_remove(self._visible_thumbnail_timeout)
+            self._visible_thumbnail_timeout = 0
         self._loader.cancel()
         self._begin_thumbnail_generation()
         self._monitor_update_serial += 1
@@ -1653,6 +1842,7 @@ class BrowserTab(Gtk.Box):
         self._directory_metadata_recursive = False
         self._directory_enumeration_complete = False
         self._incoming_directory_data = []
+        self._directory_load_updates.clear()
         self._showing_cached_directory = True
         self._user_scrolled_during_load = False
         self._reset_scroll_after_load = False
@@ -1662,11 +1852,18 @@ class BrowserTab(Gtk.Box):
             self.show_hidden,
             self._directory_batch,
             self._directory_done,
+            sort_key=self.sort_key,
+            descending=self.sort_descending,
+            lightweight=self.sort_key != "type" and self.search_mime_group == "all",
         )
 
     def _directory_batch(self, generation: int, batch: list[ItemData]) -> None:
-        if generation != self._generation or self._searching:
+        if generation != self._generation:
             return
+        batch = [
+            current for data in batch
+            if (current := self._directory_load_updates.get(data.uri, data)) is not None
+        ]
         if self._showing_cached_directory:
             self._incoming_directory_data.extend(batch)
             return
@@ -1677,30 +1874,54 @@ class BrowserTab(Gtk.Box):
         ]
         for data in batch:
             self._set_directory_data(data)
+        if self._searching:
+            return
         items = [
             FileItem(data)
             for data in batch
             if self._matches_current_filters(data)
         ]
         if items:
+            self._preserve_scroll_anchor()
             self.store.splice(self.store.get_n_items(), 0, items)
             self._directory_items_by_uri.update(
                 (item.uri, item)
                 for item in items
             )
-        self._refresh_directory_tints()
+        self._schedule_view_update()
         self.expandable_model.restore_pending_expansions()
-        self._set_base_status(self._directory_status())
 
     def _directory_done(self, generation: int, error: Exception | None) -> None:
-        if generation != self._generation or self._searching:
+        if generation != self._generation:
             return
+        if self._searching:
+            if self._showing_cached_directory and error is None:
+                incoming = {data.uri: data for data in self._incoming_directory_data}
+                incoming.update(self._directory_load_updates)
+                self._directory_data = [data for data in incoming.values() if data is not None]
+                self._directory_data_by_uri = {data.uri: data for data in self._directory_data}
+                self._directory_data_positions = {
+                    data.uri: position for position, data in enumerate(self._directory_data)
+                }
+            self._incoming_directory_data = []
+            self._showing_cached_directory = False
+            self._directory_enumeration_complete = error is None
+            self._directory_load_updates.clear()
+            self._store_directory_snapshot()
+            return
+        if self._view_update_timeout:
+            GLib.source_remove(self._view_update_timeout)
+            self._view_update_timeout = 0
+        self._refresh_directory_tints()
         if self._showing_cached_directory:
             if error is None:
-                self._reconcile_directory_data(self._incoming_directory_data)
+                incoming = {data.uri: data for data in self._incoming_directory_data}
+                incoming.update(self._directory_load_updates)
+                self._reconcile_directory_data([data for data in incoming.values() if data is not None])
             self._incoming_directory_data = []
             self._showing_cached_directory = False
         self._directory_enumeration_complete = True
+        self._directory_load_updates.clear()
         if error is not None:
             self._set_base_status(f"Unable to open location: {error}")
         elif not self._directory_data:
@@ -1723,7 +1944,7 @@ class BrowserTab(Gtk.Box):
                 {"generation": generation, "frames_remaining": 1},
             )
         selected_items = self.selected_items()
-        if selected_items:
+        if selected_items and not self._user_scrolled_during_load and self._reset_scroll_after_load:
             self.add_tick_callback(
                 self._scroll_to_uri_after_layout,
                 {
@@ -1748,8 +1969,8 @@ class BrowserTab(Gtk.Box):
         self.list_view.scroll_to(position, None, Gtk.ListScrollFlags.NONE, None)
 
     def _scroll_to_start(self) -> None:
-        if self.selection.get_n_items() > 0:
-            self._scroll_to_position(0)
+        # Avoid a deferred GridView.scroll_to(0) request surviving a model
+        # replacement and overriding scrolling during batch delivery.
         for scrolled_window in (
             self.grid_scrolled_window,
             self.list_scrolled_window,
@@ -1918,6 +2139,7 @@ class BrowserTab(Gtk.Box):
         )
 
     def _directory_view_scrolled(self, _adjustment: Gtk.Adjustment) -> None:
+        self._schedule_visible_thumbnails()
         if (
             not self._directory_enumeration_complete
             or self._searching
@@ -1975,6 +2197,7 @@ class BrowserTab(Gtk.Box):
     ) -> None:
         if generation != self._directory_metadata_generation or self._searching:
             return
+        self._preserve_scroll_anchor()
         expanded_uris = self.expandable_model.expanded_uris()
         restore_uris: set[str] = set()
         changed = False
@@ -1989,11 +2212,11 @@ class BrowserTab(Gtk.Box):
                 restore_uris.add(uri)
         if not changed:
             return
-        self._refresh_directory_tints()
+        self._schedule_view_update()
         if restore_uris:
             self.expandable_model.queue_expansion_restore(restore_uris)
-        if self.sort_key in {"deep-modified", "size"}:
-            self.sorter.changed(Gtk.SorterChange.DIFFERENT)
+        # Recursive metrics become sort keys together at completion, avoiding
+        # repeated reshuffles while the worker is still inspecting siblings.
 
     def _directory_metadata_done(
         self,
@@ -2005,6 +2228,7 @@ class BrowserTab(Gtk.Box):
         self._directory_metadata_generation = -1
         self._inflight_directory_count_uris.clear()
         if self.sort_key in {"deep-modified", "size"}:
+            self._preserve_scroll_anchor()
             self.sorter.changed(Gtk.SorterChange.DIFFERENT)
         elif self._pending_directory_count_uris:
             self._schedule_directory_counts(
@@ -2151,7 +2375,8 @@ class BrowserTab(Gtk.Box):
         for file in files:
             parent = file.get_parent()
             if parent is not None:
-                self._recent_directories.pop(parent.get_uri(), None)
+                for include_hidden in (False, True):
+                    self._recent_directories.pop((parent.get_uri(), include_hidden), None)
         if not self._searching:
             self.files_changed(files)
             self.expandable_model.files_changed(files)
@@ -2199,10 +2424,13 @@ class BrowserTab(Gtk.Box):
         """
 
         removed_uris = {file.get_uri() for file in files}
+        if not self._directory_enumeration_complete:
+            self._directory_load_updates.update((uri, None) for uri in removed_uris)
         for file in files:
             parent = file.get_parent()
             if parent is not None:
-                self._recent_directories.pop(parent.get_uri(), None)
+                for include_hidden in (False, True):
+                    self._recent_directories.pop((parent.get_uri(), include_hidden), None)
             self._remove_directory_data(file.get_uri())
         self._incoming_directory_data = [
             data for data in self._incoming_directory_data if data.uri not in removed_uris
@@ -2283,6 +2511,10 @@ class BrowserTab(Gtk.Box):
             or self._searching
         ):
             return
+        if not self._directory_enumeration_complete:
+            self._directory_load_updates.update((uri, None) for uri in removals)
+            self._directory_load_updates.update((data.uri, data) for data in updates)
+        self._preserve_scroll_anchor()
         selected_uris = {item.uri for item in self.selected_items()}
         changed = False
         for uri in removals:
@@ -2338,6 +2570,12 @@ class BrowserTab(Gtk.Box):
         """
 
         if self._searching:
+            return
+        self._preserve_scroll_anchor()
+        if self.search_mime_group != "all" and any(
+            not data.details_loaded for data in self._directory_data
+        ):
+            self.refresh()
             return
         restore_uris = (
             self._saved_expandable_uris
@@ -2720,8 +2958,14 @@ class BrowserTab(Gtk.Box):
         return GLib.SOURCE_REMOVE
 
     def dispose_tab(self) -> None:
+        if self._disposed:
+            return
+        self._disposed = True
         self.operation_panel.dispose_panel()
         self.cancel()
+        GLib.source_remove(self._cache_expiry_timeout)
+        self._recent_directories.clear()
+        self._grid_measurements.clear()
         self._thumbnails.release_owner(self._thumbnail_owner_id)
         self.expandable_model.dispose()
         self.grid_view.get_style_context().remove_provider(self._grid_style_provider)

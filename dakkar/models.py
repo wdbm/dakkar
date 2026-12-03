@@ -34,6 +34,18 @@ FILE_ATTRIBUTES = ",".join(
     )
 )
 
+# Retain themed icons in the initial worker listing so cells do not fall back
+# to symbolic icons. GIO may inspect content to select an icon; explicit content
+# type and thumbnail queries remain deferred.
+LISTING_ATTRIBUTES = ",".join(
+    attribute for attribute in FILE_ATTRIBUTES.split(",")
+    if attribute not in {
+        Gio.FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
+        Gio.FILE_ATTRIBUTE_THUMBNAIL_PATH,
+        Gio.FILE_ATTRIBUTE_THUMBNAIL_IS_VALID,
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ItemData:
@@ -51,11 +63,14 @@ class ItemData:
     created: int
     icon: Gio.Icon | None
     thumbnail_path: str | None
+    details_loaded: bool = True
+    name_collation_key: str = ""
 
     @classmethod
     def from_info(cls, file: Gio.File, info: Gio.FileInfo) -> "ItemData":
+        details_loaded = info.has_attribute(Gio.FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE)
         content_type = (
-            info.get_content_type()
+            (info.get_content_type() if details_loaded else None)
             or info.get_attribute_string(Gio.FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE)
             or "application/octet-stream"
         )
@@ -64,10 +79,11 @@ class ItemData:
             thumbnail_path = info.get_attribute_byte_string(
                 Gio.FILE_ATTRIBUTE_THUMBNAIL_PATH
             )
+        display_name = info.get_display_name() or info.get_name() or file.get_uri()
         return cls(
             uri=file.get_uri(),
             name=info.get_name() or "",
-            display_name=info.get_display_name() or info.get_name() or file.get_uri(),
+            display_name=display_name,
             is_directory=info.get_file_type() == Gio.FileType.DIRECTORY,
             is_symlink=info.get_is_symlink(),
             is_hidden=info.get_is_hidden() or info.get_is_backup(),
@@ -79,8 +95,10 @@ class ItemData:
             modified=info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED),
             accessed=info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_ACCESS),
             created=info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_CREATED),
-            icon=info.get_icon(),
+            icon=info.get_icon() if info.has_attribute(Gio.FILE_ATTRIBUTE_STANDARD_ICON) else None,
             thumbnail_path=thumbnail_path,
+            details_loaded=details_loaded,
+            name_collation_key=GLib.utf8_collate_key_for_filename(display_name, -1),
         )
 
 
@@ -103,11 +121,12 @@ class FileItem(GObject.Object):
         self.data = data
         self.relevance = relevance
         self.file = Gio.File.new_for_uri(data.uri)
-        self.display_name_collation_key = GLib.utf8_collate_key_for_filename(
+        self.display_name_collation_key = data.name_collation_key or GLib.utf8_collate_key_for_filename(
             data.display_name,
             -1,
         )
         self.directory_count: int | None = None
+        self._type_description: tuple[str, str, str] | None = None
         self.deep_modified = data.modified
         self.deep_size = data.size
 
@@ -146,6 +165,13 @@ class FileItem(GObject.Object):
 
     @property
     def content_type(self) -> str:
+        # Launching and properties must use an inspected type, not the fast
+        # filename hint used while populating the view.
+        if not self.data.details_loaded:
+            try:
+                self.data = query_item_data(self.file)
+            except GLib.Error:
+                pass
         return self.data.content_type
 
     @property
@@ -167,8 +193,26 @@ class FileItem(GObject.Object):
     def type_text(self) -> str:
         if self.data.is_directory:
             return "Directory"
-        description = Gio.content_type_get_description(self.data.content_type)
-        return description or self.data.content_type
+        return self._describe_type()[1]
+
+    def _describe_type(self) -> tuple[str, str, str]:
+        """
+        Cache the description and sort key until the content type changes.
+        """
+
+        if self._type_description is None or self._type_description[0] != self.data.content_type:
+            description = Gio.content_type_get_description(self.data.content_type) or self.data.content_type
+            self._type_description = (
+                self.data.content_type, description,
+                GLib.utf8_collate_key_for_filename(description, -1),
+            )
+        return self._type_description
+
+    @property
+    def type_collation_key(self) -> str:
+        if self.is_directory:
+            return ""
+        return self._describe_type()[2]
 
 
 def query_item_data(file: Gio.File, cancellable: Gio.Cancellable | None = None) -> ItemData:

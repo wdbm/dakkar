@@ -38,7 +38,8 @@ def application_css(system_theme: bool) -> bytes:
         .dakkar-status {{ padding: 5px 10px; }}
         .dakkar-operation-progress, .dakkar-operation-progress text {{ color: inherit; }}
         .dakkar-operation-progress text {{ font-size: 1em; }}
-        .dakkar-grid-cell {{ padding: 8px; border-radius: 8px; }}
+        .dakkar-grid-view > child {{ padding: 0; margin: 0; }}
+        .dakkar-grid-cell {{ padding: 0; margin: 0; border-spacing: 0; border-radius: 8px; }}
         .dakkar-grid-label {{ font-size: 0.92em; }}
         .dakkar-high-contrast button {{
             border: 1px solid {border_colour};
