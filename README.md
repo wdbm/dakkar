@@ -1,8 +1,62 @@
 # Dakkar
 
-![](dakkar_1.png)
-
 Dakkar is a Python GNOME file browser with grid, list and expandable-list views, windows, tabs, panes, and optional position and colour ranking visualisations.
+
+<table>
+    <tr>
+        <td width="50%"><img src="media/dakkar-grid.png" alt="Grid view with artwork and directory counts"></td>
+        <td width="50%"><img src="media/dakkar-directory-menu.png" alt="Directory context menu"></td>
+    </tr>
+    <tr>
+        <td width="50%"><img src="media/dakkar-list.png" alt="List view with file details"></td>
+        <td width="50%"><img src="media/dakkar-breadcrumb-menu.png" alt="Breadcrumb context menu"></td>
+    </tr>
+    <tr>
+        <td width="50%"><img src="media/dakkar-expandable.png" alt="Expanded nested directories"></td>
+        <td width="50%"><img src="media/dakkar-create-directory.png" alt="Create directory dialogue"></td>
+    </tr>
+    <tr>
+        <td width="50%"><img src="media/dakkar-tabs-panes.png" alt="Multiple tabs and directory panes"></td>
+        <td width="50%"><img src="media/dakkar-create-file.png" alt="Create file dialogue"></td>
+    </tr>
+    <tr>
+        <td width="50%"><img src="media/dakkar-rename-uuid.png" alt="UUID4T8 renaming preview"></td>
+        <td width="50%"><img src="media/dakkar-rename-slugs.png" alt="Slugified filename preview"></td>
+    </tr>
+    <tr>
+        <td width="50%"><img src="media/dakkar-grid-settings.png" alt="Grid appearance controls"></td>
+        <td width="50%"></td>
+    </tr>
+</table>
+
+## Screenshots
+
+`tools/capture_screenshots.py` captures the source checkout on a private virtual desktop using synthetic files. The runner uses Bubblewrap namespaces, a private D-Bus session and Xvfb. Personal home directories, desktop sockets, bookmarks, mounted drives and network access are excluded. Source is copied to a read-only location, and only the newly created output directory is writable outside the disposable environment. Namespace isolation is required; there is no fallback to the personal desktop.
+
+Install the screenshot tools alongside the application dependencies:
+
+```Bash
+sudo apt install bubblewrap xvfb xauth dbus imagemagick fonts-dejavu-core adwaita-icon-theme
+```
+
+Generate the complete collection after a commit or before reviewing changes:
+
+```Bash
+/usr/bin/python3 tools/capture_screenshots.py
+```
+
+The printed output path is a UTC-prefixed directory below `/tmp`, containing PNGs, an `index.html` contact sheet, `manifest.json` and `capture.log`. The manifest records the commit, whether the working tree has uncommitted changes, GTK version and individual scene results. Captures use a 1280 × 900 display, Adwaita dark appearance, DejaVu Sans and scale factor one. The demonstration includes invented text, a PDF and generated artwork; image thumbnails are prepared at a private desktop cache before the application is opened. GTK, icon and font versions can affect rendering; UUID4T8 previews contain freshly generated identifiers. The virtual desktop has no window manager, so dialogues may lack the external title bars supplied by a normal desktop.
+
+Successful PNGs are also copied to `media/` at the current working directory using stable names such as `dakkar-grid.png`. Run the command from the repository root to refresh the README images. Matching images are replaced; unrelated files and images for failed or unselected scenes are preserved. Only PNGs are copied to `media/`; the gallery, manifest and log remain at the capture output directory.
+
+List scenes or capture a selected subset:
+
+```Bash
+/usr/bin/python3 tools/capture_screenshots.py --list-scenes
+/usr/bin/python3 tools/capture_screenshots.py --scenes=grid,directory-menu,rename-slugs --output=/tmp/dakkar-selected-screenshots
+```
+
+An existing output path is refused. Interface waits have a configurable deadline, `--timeout=30`, and incomplete collections return a non-zero exit status. A kernel or security policy which prevents Bubblewrap user namespaces must be configured to permit the runner before capture can proceed. The script does not install, commit, push or publish anything. Generated collections can be reviewed locally or retained as CI artefacts. Temporary source copies, demonstration files, settings and thumbnail caches are discarded when the run ends.
 
 ## Setup
 
